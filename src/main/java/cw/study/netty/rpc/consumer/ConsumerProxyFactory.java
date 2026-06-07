@@ -3,6 +3,7 @@ package cw.study.netty.rpc.consumer;
 import cw.study.netty.rpc.codec.CWDecoder;
 import cw.study.netty.rpc.codec.RequestEncoder;
 import cw.study.netty.rpc.exception.RPCException;
+import cw.study.netty.rpc.limit.RateLimiter;
 import cw.study.netty.rpc.loadbalance.LoadBalancer;
 import cw.study.netty.rpc.loadbalance.RandomLoadBalancer;
 import cw.study.netty.rpc.loadbalance.RoundRobinLoadBalancer;
@@ -25,10 +26,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.util.concurrent.*;
 
 /**
  * @author thisdcw-macAir@gmail.com
@@ -37,24 +35,20 @@ import java.util.concurrent.TimeoutException;
 @Slf4j
 public class ConsumerProxyFactory {
 
-    //在途请求
-    private final Map<Integer, CompletableFuture<Response>> inFlightRequestTable;
-
     public final ConnectionManager connectionManager;
 
     private final ServiceRegistry serviceRegistry;
 
     private final ConsumerProperties consumerProperties;
 
-    private final HashedWheelTimer timeoutTimer;
+    private final InFlightRequestManger inFlightRequestManger;
 
     public ConsumerProxyFactory(ConsumerProperties consumerProperties) throws Exception {
         this.serviceRegistry = new DefaultServiceRegistry();
         this.serviceRegistry.init(consumerProperties.getRegisterConfig());
         this.connectionManager = new ConnectionManager(createBootstrap(consumerProperties));
-        this.inFlightRequestTable = new ConcurrentHashMap<>();
         this.consumerProperties = consumerProperties;
-        this.timeoutTimer = new HashedWheelTimer(1, TimeUnit.SECONDS, 64);
+        this.inFlightRequestManger = new InFlightRequestManger(consumerProperties);
     }
 
     public Bootstrap createBootstrap(ConsumerProperties consumerProperties) {
@@ -88,12 +82,7 @@ public class ConsumerProxyFactory {
     private class ConsumerHandler extends SimpleChannelInboundHandler<Response> {
         @Override
         protected void channelRead0(ChannelHandlerContext channelHandlerContext, Response response) {
-            CompletableFuture<Response> requestFuture = inFlightRequestTable.remove(response.getRequestId());
-            if (requestFuture == null) {
-                log.warn("request id {} 找不到", response.getRequestId());
-                return;
-            }
-            requestFuture.complete(response);
+            inFlightRequestManger.completeRequest(response.getRequestId(), response);
         }
 
         @Override
@@ -168,41 +157,42 @@ public class ConsumerProxyFactory {
                 CompletableFuture<Response> requestFuture = callRpc(request, metadata);
                 response = requestFuture.get(consumerProperties.getRequestTimeout(), TimeUnit.MILLISECONDS);
             } catch (Exception e) {
-                long methodMs = consumerProperties.getMethodTimeoutMs() - (System.currentTimeMillis() - start);
-                if (methodMs <= 0) {
-                    throw new TimeoutException();
-                }
-                RetryContext context = new RetryContext();
-                context.setFailService(metadata);
-                context.setServiceMetadataList(serviceMetadata);
-                context.setMethodTimeoutMs(methodMs);
-                context.setLoadBalancer(loadBalancer);
-                context.setRequestTimeoutMs(consumerProperties.getRequestTimeout());
-                context.setDoRpcFunction(provider -> callRpc(buildRequest(method, args), provider));
-                log.info("超时了,进行重试");
-                response = retryPolicy.retry(context);
+                response = doRetry(method, args, e, start, metadata, serviceMetadata);
             }
             return processResponse(response);
         }
 
+        private Response doRetry(Method method, Object[] args, Exception e, long start, ServiceMetadata metadata, List<ServiceMetadata> serviceMetadata) throws Exception {
+            if (e instanceof ExecutionException ee && ee.getCause() instanceof RPCException rpcException && !rpcException.retry()) {
+                throw rpcException;
+            }
+
+            Response response;
+            long methodMs = consumerProperties.getMethodTimeoutMs() - (System.currentTimeMillis() - start);
+            if (methodMs <= 0) {
+                throw new TimeoutException();
+            }
+            log.warn("rpc出现了异常,进行重试", e);
+            RetryContext context = new RetryContext();
+            context.setFailService(metadata);
+            context.setServiceMetadataList(serviceMetadata);
+            context.setMethodTimeoutMs(methodMs);
+            context.setLoadBalancer(loadBalancer);
+            context.setRequestTimeoutMs(consumerProperties.getRequestTimeout());
+            context.setDoRpcFunction(provider -> callRpc(buildRequest(method, args), provider));
+            response = retryPolicy.retry(context);
+            return response;
+        }
+
         private CompletableFuture<Response> callRpc(Request request, ServiceMetadata provider) {
-            CompletableFuture<Response> responseFuture = new CompletableFuture<>();
+            CompletableFuture<Response> responseFuture = inFlightRequestManger.inFlightRequest(request, consumerProperties.getRequestTimeout(), provider);
+
             Channel channel = connectionManager.getChannel(provider.getHost(), provider.getPort());
             if (channel == null) {
                 responseFuture.completeExceptionally(new RPCException("provider 连接失败"));
                 return responseFuture;
             }
-            inFlightRequestTable.put(request.getRequestId(), responseFuture);
 
-            Timeout timeout = timeoutTimer.newTimeout((t) -> {
-                        responseFuture.completeExceptionally(new TimeoutException());
-                    }, consumerProperties.getRequestTimeout(),
-                    TimeUnit.MILLISECONDS);
-
-            responseFuture.whenComplete((r, e) -> {
-                inFlightRequestTable.remove(request.getRequestId());
-                timeout.cancel();
-            });
             channel.writeAndFlush(request).addListener((f) -> {
                 log.info("发送了{}", request.getRequestId());
                 if (!f.isSuccess()) {

@@ -9,5 +9,4 @@ public interface Limiter {
     boolean tryAcquire();
 
     void release();
-
 }

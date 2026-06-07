@@ -10,4 +10,9 @@ public class RPCException extends RuntimeException {
         super(message);
     }
 
+    public boolean retry() {
+        return true;
+    }
+
+
 }

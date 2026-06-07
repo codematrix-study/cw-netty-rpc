@@ -3,6 +3,9 @@ package cw.study.netty.rpc.consumer;
 import cw.study.netty.rpc.api.Add;
 import cw.study.netty.rpc.register.RegisterConfig;
 
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CyclicBarrier;
+
 /**
  * @author thisdcw-macAir@gmail.com
  * @date 2026/1/4 18:18
@@ -19,14 +22,20 @@ public class ConsumerApp {
 
         ConsumerProxyFactory proxyFactory = new ConsumerProxyFactory(properties);
         Add consumer = proxyFactory.createConsumerProxy(Add.class);
-        while (true) {
-            try {
-                System.out.println(consumer.add(11, 4));
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-            Thread.sleep(1000);
+
+
+        CyclicBarrier cyclicBarrier = new CyclicBarrier(10);
+        for (int i = 0; i < 10; i++) {
+            new Thread(() -> {
+                try {
+                    cyclicBarrier.await();
+                    System.out.println(consumer.add(11, 4));
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            }).start();
         }
+
     }
 
 
