@@ -22,6 +22,10 @@ public class ConsumerProperties {
 
     private String retryPolicy = "forking";
 
+    private int rpcPerSecond = 10;
+
+    private int rpcPerChannel = 5;
+
     private RegisterConfig registerConfig = new RegisterConfig();
 
 }
